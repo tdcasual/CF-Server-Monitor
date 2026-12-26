@@ -2,6 +2,7 @@ import { computed } from 'vue'
 import { formatBytes, getFlagRegionCode, isServerOnline } from '../utils/api'
 import { getPublicAssetUrl } from '../utils/config'
 import { currentLang, useTranslation } from '../utils/i18n'
+import { getThreeNetPanelCount } from '../utils/themeOptions'
 import { LATENCY_WINDOW, PING } from '../utils/constants'
 import { formatBillingPrice } from '../utils/server.js'
 
@@ -17,10 +18,16 @@ export const DEFAULT_SERVER_CARD_CONFIG = {
   display_mode: 'bar'
 }
 
+// 首页三网面板的候选节点，按展示优先级排列；loss 末条为 false（后台设为 0）时跳过。
 const THREE_NET_DEFS = [
-  { key: 'ct', pingField: 'ping_ct', lossField: 'loss_ct', labelKey: 'pingCt', fallbackLabel: 'CT' },
-  { key: 'cu', pingField: 'ping_cu', lossField: 'loss_cu', labelKey: 'pingCu', fallbackLabel: 'CU' },
-  { key: 'cm', pingField: 'ping_cm', lossField: 'loss_cm', labelKey: 'pingCm', fallbackLabel: 'CM' }
+  { key: 'ct', pingField: 'ping_ct', lossField: 'loss_ct', nameKey: 'custom_ct_name', labelKey: 'customCt', fallbackLabel: 'CT' },
+  { key: 'cu', pingField: 'ping_cu', lossField: 'loss_cu', nameKey: 'custom_cu_name', labelKey: 'customCu', fallbackLabel: 'CU' },
+  { key: 'cm', pingField: 'ping_cm', lossField: 'loss_cm', nameKey: 'custom_cm_name', labelKey: 'customCm', fallbackLabel: 'CM' },
+  { key: 'bd', pingField: 'ping_bd', lossField: 'loss_bd', nameKey: 'custom_bd_name', labelKey: null, fallbackLabel: 'BGP' },
+  { key: 'node_1', pingField: 'ping_node_1', lossField: 'loss_node_1', nameKey: 'node_1_name', labelKey: null, fallbackLabel: 'Node 1' },
+  { key: 'node_2', pingField: 'ping_node_2', lossField: 'loss_node_2', nameKey: 'node_2_name', labelKey: null, fallbackLabel: 'Node 2' },
+  { key: 'node_3', pingField: 'ping_node_3', lossField: 'loss_node_3', nameKey: 'node_3_name', labelKey: null, fallbackLabel: 'Node 3' },
+  { key: 'node_4', pingField: 'ping_node_4', lossField: 'loss_node_4', nameKey: 'node_4_name', labelKey: null, fallbackLabel: 'Node 4' }
 ]
 
 const DEFAULT_THREE_NET_POINT_COUNT = LATENCY_WINDOW.POINTS
@@ -224,7 +231,7 @@ export function useServerCardData(props) {
     const hours = Math.floor((totalSeconds % 86400) / 3600)
     const minutes = Math.floor((totalSeconds % 3600) / 60)
     const seconds = totalSeconds % 60
-    const zh = currentLang.value === 'zh'
+    const zh = currentLang.value.startsWith('zh')
     const parts = []
 
     if (days > 0) parts.push(zh ? `${days}天` : `${days}d`)
@@ -277,8 +284,22 @@ export function useServerCardData(props) {
   }
 
   const isPingDisabled = (ping) => ping === false || ping === 'false'
+  const noSampleText = computed(() => trans.value.noSamples)
+  const neutralProbeColor = 'rgba(255, 255, 255, 0.08)'
+  const isMissingProbeMetric = (value) => value === null || value === undefined || value === ''
+  const hasPositiveLoss = (value) => {
+    const normalized = normalizeProbeMetricValue(value)
+    return typeof normalized === 'number' && Number.isFinite(normalized) && normalized > 0
+  }
+  const getProbeStatus = (ping, loss) => {
+    if (isPingDisabled(ping) && isPingDisabled(loss)) return 'disabled'
+    if (isPingValid(ping)) return 'value'
+    if (isMissingProbeMetric(ping) && !hasPositiveLoss(loss)) return 'no-sample'
+    return 'timeout'
+  }
 
-  const getPingColor = (ping) => {
+  const getPingColor = (ping, loss = null) => {
+    if (getProbeStatus(ping, loss) === 'no-sample') return neutralProbeColor
     if (!isPingValid(ping)) return 'var(--accent-red)'
     const val = parseInt(ping)
     if (val < PING.GOOD_THRESHOLD) return 'var(--accent-green)'
@@ -289,16 +310,26 @@ export function useServerCardData(props) {
 
   const getLossColor = (loss) => {
     const value = normalizeProbeMetricValue(loss)
-    if (value === null || value === false) return 'rgba(255, 255, 255, 0.08)'
+    if (value === null || value === false) return neutralProbeColor
     if (value <= 0) return 'var(--accent-green)'
     if (value < 5) return 'var(--accent-blue)'
     if (value < 20) return 'var(--accent-yellow)'
     return 'var(--accent-red)'
   }
 
-  const formatPingValue = (value) => isPingValid(value) ? `${Math.round(Number(value))}ms` : trans.value.timeout
-  const formatLossValue = (value) => formatPercentValue(normalizeProbeMetricValue(value))
-  const noSampleText = computed(() => currentLang.value === 'zh' ? '无样本' : 'No samples')
+  const formatPingValue = (value, loss = null) => {
+    const status = getProbeStatus(value, loss)
+    if (status === 'value') return `${Math.round(Number(value))}ms`
+    if (status === 'no-sample' || status === 'disabled') return noSampleText.value
+    return trans.value.timeout
+  }
+
+  const formatLossValue = (value) => {
+    const normalized = normalizeProbeMetricValue(value)
+    if (typeof normalized === 'number' && Number.isFinite(normalized)) return formatPercentValue(normalized)
+    if (isMissingProbeMetric(value) || isPingDisabled(value)) return noSampleText.value
+    return trans.value.timeout
+  }
 
   const formatLatencyTimeText = (timestamp) => {
     const startTs = normalizeLatencyTimestamp(timestamp, 0)
@@ -312,14 +343,13 @@ export function useServerCardData(props) {
     return timeText ? `${timeText} · ${summary}` : summary
   }
 
-  const formatPingBucketSummary = (hasPing, ping, offline) => {
-    if (offline) return trans.value.offline
+  const formatPingBucketSummary = (hasPing, ping, loss) => {
     if (hasPing) return `${trimFixed(ping, 1)} ms`
+    if (hasPositiveLoss(loss)) return trans.value.timeout
     return noSampleText.value
   }
 
-  const formatLossBucketSummary = (hasLoss, loss, offline) => {
-    if (offline) return trans.value.offline
+  const formatLossBucketSummary = (hasLoss, loss) => {
     if (hasLoss) return `${trimFixed(loss, 1)}%`
     return noSampleText.value
   }
@@ -333,13 +363,15 @@ export function useServerCardData(props) {
         if (!ts) return null
         return { ts, value: normalizeProbeMetricValue(point[key]) }
       })
-      .filter(point => point && point.value !== false)
+      // Keep failed probes as positional placeholders so later samples stay
+      // aligned with their original time buckets in the latency chart.
+      .filter(point => point)
       .sort((a, b) => a.ts - b.ts)
   }
 
   const getLatestSeriesValue = (series, fallback) => {
     for (let index = series.length - 1; index >= 0; index -= 1) {
-      if (series[index].value !== null) return series[index].value
+      if (series[index].value !== null && series[index].value !== false) return series[index].value
     }
     const value = normalizeProbeMetricValue(fallback)
     return value === false ? null : value
@@ -367,59 +399,87 @@ export function useServerCardData(props) {
     return Math.max(pingCount, lossCount, getLatencyWindowConfigPointCount())
   }
 
-  const threeNetDetails = computed(() => THREE_NET_DEFS
-    .map(def => {
-      const label = trans.value[def.labelKey] || def.fallbackLabel
-      const pingSeries = getLatencySeries('ping', def.key)
-      const lossSeries = getLatencySeries('loss', def.key)
-      const pointCount = Math.max(pingSeries.length, lossSeries.length, getLatencyWindowPointCount())
-      const points = Array.from({ length: pointCount }, (_, index) => {
-        const pingPoint = pingSeries[index] ?? null
-        const lossPoint = lossSeries[index] ?? null
-        const ping = pingPoint?.value ?? null
-        const loss = lossPoint?.value ?? null
-        const timestamp = pingPoint?.ts ?? lossPoint?.ts ?? null
-        const hasPing = typeof ping === 'number' && Number.isFinite(ping) && ping >= 0
-        const hasLoss = typeof loss === 'number' && Number.isFinite(loss)
-        const offline = !hasPing && !hasLoss
-        const pingSummary = formatPingBucketSummary(hasPing, ping, offline)
-        const lossSummary = formatLossBucketSummary(hasLoss, loss, offline)
-        return {
-          ping,
-          loss,
-          pingHeight: hasPing ? 84 : 25,
-          lossHeight: hasLoss ? 84 : 25,
-          pingColor: hasPing ? getPingColor(ping) : 'var(--accent-red)',
-          lossColor: offline ? 'var(--accent-red)' : getLossColor(loss),
-          pingOpacity: hasPing ? 0.94 : 0.52,
-          lossOpacity: hasLoss ? 0.94 : (offline ? 0.52 : 0.42),
-          pingTooltip: formatBucketTooltip(timestamp, pingSummary),
-          lossTooltip: formatBucketTooltip(timestamp, lossSummary)
-        }
-      })
-      const hasMeasuredPoint = points.some(point => (
-        (typeof point.ping === 'number' && Number.isFinite(point.ping)) ||
-        (typeof point.loss === 'number' && Number.isFinite(point.loss))
-      ))
+  // 判定“后台把该节点设成了 0（不使用该节点）”：优先用实时上报的 loss 标量（秒级生效），
+  // 缺失时回退到 loss 窗口的最后一条（最多滞后一个缓存周期）。只认 false，数值 0 是合法的 0% 丢包。
+  const isDisabledByLatestLoss = (key) => {
+    const realtime = normalizeProbeMetricValue(props.server[`loss_${key}`])
+    if (realtime === false) return true
+    if (realtime !== null) return false
 
+    const loss = Array.isArray(props.server.loss) ? props.server.loss : []
+    if (loss.length === 0) return false
+    const last = loss[loss.length - 1]
+    if (!last || typeof last !== 'object') return false
+    return normalizeProbeMetricValue(last[key]) === false
+  }
+
+  const buildThreeNetRow = (def) => {
+    const customName = props.sysConfig?.[def.nameKey]
+    const label = String(customName || trans.value[def.labelKey] || def.fallbackLabel)
+    const pingSeries = getLatencySeries('ping', def.key)
+    const lossSeries = getLatencySeries('loss', def.key)
+    const pointCount = Math.max(pingSeries.length, lossSeries.length, getLatencyWindowPointCount())
+    const points = Array.from({ length: pointCount }, (_, index) => {
+      const pingPoint = pingSeries[index] ?? null
+      const lossPoint = lossSeries[index] ?? null
+      const ping = pingPoint?.value ?? null
+      const loss = lossPoint?.value ?? null
+      const timestamp = pingPoint?.ts ?? lossPoint?.ts ?? null
+      const hasPing = typeof ping === 'number' && Number.isFinite(ping) && ping >= 0
+      const hasLoss = typeof loss === 'number' && Number.isFinite(loss)
+      const pingSummary = formatPingBucketSummary(hasPing, ping, loss)
+      const lossSummary = formatLossBucketSummary(hasLoss, loss)
       return {
-        ...def,
-        label,
-        latestPing: getLatestSeriesValue(pingSeries, props.server[def.pingField]),
-        averageLoss: getAverageSeriesValue(lossSeries, props.server[def.lossField]),
-        title: hasMeasuredPoint ? '' : `${label} ${trans.value.offline}`,
-        points
+        ping,
+        loss,
+        pingHeight: hasPing ? 84 : 25,
+        lossHeight: hasLoss ? 84 : 25,
+        pingColor: hasPing ? getPingColor(ping, loss) : (hasPositiveLoss(loss) ? 'var(--accent-red)' : neutralProbeColor),
+        lossColor: hasLoss ? getLossColor(loss) : neutralProbeColor,
+        pingOpacity: hasPing ? 0.94 : 0.52,
+        lossOpacity: hasLoss ? 0.94 : 0.42,
+        pingTooltip: formatBucketTooltip(timestamp, pingSummary),
+        lossTooltip: formatBucketTooltip(timestamp, lossSummary)
       }
     })
-  )
+    const hasMeasuredPoint = points.some(point => (
+      (typeof point.ping === 'number' && Number.isFinite(point.ping)) ||
+      (typeof point.loss === 'number' && Number.isFinite(point.loss))
+    ))
+
+    return {
+      ...def,
+      label,
+      latestPing: getLatestSeriesValue(pingSeries, props.server[def.pingField]),
+      averageLoss: getAverageSeriesValue(lossSeries, props.server[def.lossField]),
+      title: hasMeasuredPoint ? '' : `${label} ${noSampleText.value}`,
+      points
+    }
+  }
+
+  const threeNetPanelCount = computed(() => getThreeNetPanelCount(props.sysConfig?.theme_options))
+
+  const threeNetDetails = computed(() => {
+    const enabled = []
+    const disabled = []
+    for (const def of THREE_NET_DEFS) {
+      (isDisabledByLatestLoss(def.key) ? disabled : enabled).push(def)
+    }
+    // 启用的节点优先且保持原顺序；不足配置条数时用禁用节点按原顺序补位
+    return [...enabled, ...disabled].slice(0, threeNetPanelCount.value).map(buildThreeNetRow)
+  })
 
   const hasThreeNetDetails = computed(() => threeNetDetails.value.length > 0)
 
   const pingList = computed(() => [
-    { label: 'CT', value: props.server.ping_ct },
-    { label: 'CU', value: props.server.ping_cu },
-    { label: 'CM', value: props.server.ping_cm },
-    { label: 'BGP', value: props.server.ping_bd }
+    { label: 'CT', value: props.server.ping_ct, loss: props.server.loss_ct },
+    { label: 'CU', value: props.server.ping_cu, loss: props.server.loss_cu },
+    { label: 'CM', value: props.server.ping_cm, loss: props.server.loss_cm },
+    { label: 'BGP', value: props.server.ping_bd, loss: props.server.loss_bd },
+    { label: props.server.node_1_name || 'Node 1', value: props.server.ping_node_1, loss: props.server.loss_node_1 },
+    { label: props.server.node_2_name || 'Node 2', value: props.server.ping_node_2, loss: props.server.loss_node_2 },
+    { label: props.server.node_3_name || 'Node 3', value: props.server.ping_node_3, loss: props.server.loss_node_3 },
+    { label: props.server.node_4_name || 'Node 4', value: props.server.ping_node_4, loss: props.server.loss_node_4 }
   ].filter(ping => !isPingDisabled(ping.value)))
 
   const hasPingData = computed(() => pingList.value.length > 0)
@@ -477,6 +537,7 @@ export function useServerCardData(props) {
     hasPingData,
     threeNetDetails,
     hasThreeNetDetails,
+    threeNetPanelCount,
     getPublicAssetUrl,
     formatBytes
   }
