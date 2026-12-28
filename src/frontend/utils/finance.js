@@ -61,6 +61,8 @@ const FINANCE_CURRENCY_CONFIG = Object.freeze({
 
 const BILLING_CYCLE_DAYS = Object.freeze({
   month: 30,
+  week: 7,
+  thirty_days: 30,
   quarter: 90,
   half_year: 180,
   year: 365,
@@ -226,24 +228,27 @@ export function calculateFinanceSummary(servers, exchangeRates = DEFAULT_EXCHANG
     if (priceCNY <= 0) continue
 
     summary.configuredCount++
-    summary.totalValueCNY += priceCNY
     summary.monthlyAverageCostCNY += calculateMonthlyAverageCostCNY(server, priceCNY)
 
     const expireDate = String(server?.expire_date || server?.expired_at || '').trim()
     if (!expireDate) {
       summary.missingExpireCount++
+      // 无到期日无法按剩余时长折算，退化为按单个计费周期计价
+      summary.totalValueCNY += priceCNY
       continue
     }
 
-    const remainingValue = calculateRemainingValueCNY(server, priceCNY, now)
-    if (remainingValue <= 0) summary.expiredCount++
-    summary.remainingValueCNY += remainingValue
+    // 按实际剩余可用时长折算：单价 × (剩余时长 / 计费周期)，总价值与剩余价值同口径
+    const termValue = calculateRemainingValueCNY(server, priceCNY, now)
+    summary.totalValueCNY += termValue
+    if (termValue <= 0) summary.expiredCount++
+    summary.remainingValueCNY += termValue
   }
 
   return summary
 }
 
-export function calculateRemainingValueCNY(server, priceCNY, now = Date.now()) {
+function calculateRemainingValueCNY(server, priceCNY, now = Date.now()) {
   const expireDate = String(server?.expire_date || server?.expired_at || '').trim()
   if (!expireDate || priceCNY <= 0) return 0
 
@@ -259,10 +264,10 @@ export function calculateRemainingValueCNY(server, priceCNY, now = Date.now()) {
   const billingCycleMs = getBillingCycleDays(server) * MS_PER_DAY
   if (billingCycleMs <= 0) return priceCNY
 
-  return Math.min(priceCNY, priceCNY * (diffMs / billingCycleMs))
+  return priceCNY * (diffMs / billingCycleMs)
 }
 
-export function calculateMonthlyAverageCostCNY(server, priceCNY) {
+function calculateMonthlyAverageCostCNY(server, priceCNY) {
   if (priceCNY <= 0) return 0
   const billingCycleDays = getBillingCycleDays(server)
   return billingCycleDays > 0 ? priceCNY / billingCycleDays * MONTH_DAYS : 0
@@ -312,7 +317,7 @@ function normalizeServerCurrency(server) {
 function getBillingCycleDays(server) {
   const cycleValue = detectBillingCycle(server?.price) || server?.billing_cycle
   const cycle = getBillingCycleOption(cycleValue)
-  return BILLING_CYCLE_DAYS[cycle.value] || (cycle.months * MONTH_DAYS)
+  return BILLING_CYCLE_DAYS[cycle.value] || cycle.days || (cycle.months * MONTH_DAYS)
 }
 
 function hasFreeTag(server) {
